@@ -57,7 +57,11 @@ for (const ext of doc.getRoot().listExtensionsUsed()) {
     if (ext.extensionName === 'EXT_texture_webp') {
         ext.dispose();
     }
+    if (ext.extensionName === 'EXT_meshopt_compression') {
+        ext.dispose();
+    }
 }
 
-await doc.transform(dedup());
+await doc.transform(
+    dedup());
 await io.write(output, doc);
