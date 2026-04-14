@@ -5,7 +5,7 @@ COPY scripts/package.json scripts/package-lock.json ./
 RUN npm install
 
 # Stage 2: Main app
-FROM python:3.13-slim-bookworm
+FROM python:3.11-slim-bookworm
 
 WORKDIR /app
 
@@ -27,7 +27,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# Copy node_modules từ stage 1
 COPY --from=node-deps /scripts/node_modules /app/scripts/node_modules
 
 EXPOSE 8000
