@@ -108,6 +108,7 @@ Once running, open:
 | --- | --- | --- |
 | `GET` | `/health` | Health check |
 | `POST` | `/convert` | Upload `.glb`, convert to `.usdz`, upload to storage, return public URL |
+| `POST` | `/convert-batch` | Upload multiple `.glb` files, convert & upload each, return ordered results with original filenames and URLs |
 | `POST` | `/convert-from-url` | Download `.glb` from a public URL, convert, upload to storage |
 | `POST` | `/convert-from-storage` | Download `.glb` directly from R2/MinIO/S3 (supports private buckets), convert, upload |
 | `POST` | `/convert-from-minio` | Legacy alias for `/convert-from-storage` |

@@ -5,6 +5,7 @@ import io
 import uuid
 import asyncio
 import urllib.request
+from typing import Literal, Optional
 from urllib.parse import unquote, urlparse
 import boto3
 from botocore.client import Config
@@ -13,8 +14,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 import subprocess
 
-# Import 
+# Import
 from config import settings
+from quicklook_fixes import GLTF_IMPORT_OPTIONS, prepare_scene_for_quicklook
 
 # Cấu hình S3-compatible client (hỗ trợ Cloudflare R2, MinIO, AWS S3)
 s3_client = boto3.client(
@@ -58,6 +60,32 @@ app = FastAPI(
     openapi_url="/openapi.json",
 )
 
+
+def _patch_binary_schemas(node):
+    """Đổi contentMediaType sang format=binary để Swagger UI hiện nút chọn file cho list[UploadFile]."""
+    if isinstance(node, dict):
+        if node.get("contentMediaType") == "application/octet-stream":
+            node.pop("contentMediaType", None)
+            node["type"] = "string"
+            node["format"] = "binary"
+        for value in node.values():
+            _patch_binary_schemas(value)
+    elif isinstance(node, list):
+        for item in node:
+            _patch_binary_schemas(item)
+
+
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+    openapi_schema = FastAPI.openapi(app)
+    _patch_binary_schemas(openapi_schema)
+    app.openapi_schema = openapi_schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi
+
 TEMP_DIR = "/tmp/usdz_converter"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
@@ -72,6 +100,44 @@ class ConvertSuccessResponse(BaseModel):
         ...,
         examples=["https://cdn.example.com/550e8400-e29b-41d4-a716-446655440000.usdz"],
         description="Public URL của file `.usdz` sau khi upload lên storage.",
+    )
+
+
+class BatchConvertItemResult(BaseModel):
+    index: int = Field(..., examples=[0], description="Thứ tự file trong danh sách gửi lên (bắt đầu từ 0).")
+    filename: str = Field(..., examples=["chair.glb"], description="Tên file `.glb` gốc.")
+    status: Literal["success", "error"] = Field(
+        ...,
+        examples=["success"],
+        description="Trạng thái convert của file này.",
+    )
+    usdz_url: Optional[str] = Field(
+        default=None,
+        examples=["https://cdn.example.com/550e8400-e29b-41d4-a716-446655440000.usdz"],
+        description="Public URL của file `.usdz` sau khi upload (null nếu lỗi).",
+    )
+    error: Optional[str] = Field(
+        default=None,
+        examples=[None],
+        description="Chi tiết lỗi nếu file này xử lý thất bại (null nếu thành công).",
+    )
+
+
+class BatchConvertResponse(BaseModel):
+    status: Literal["success", "partial_success", "failed"] = Field(
+        ...,
+        examples=["success"],
+        description=(
+            "Trạng thái tổng của batch: `success` (tất cả thành công), "
+            "`partial_success` (một phần thành công, một phần lỗi), `failed` (tất cả lỗi)."
+        ),
+    )
+    total: int = Field(..., examples=[2], description="Tổng số file đã nhận.")
+    succeeded: int = Field(..., examples=[2], description="Số file convert & upload thành công.")
+    failed: int = Field(..., examples=[0], description="Số file xử lý thất bại.")
+    results: list[BatchConvertItemResult] = Field(
+        ...,
+        description="Danh sách kết quả giữ nguyên đúng thứ tự gửi lên, kèm tên file gốc và link đã upload.",
     )
 
 
@@ -123,23 +189,29 @@ def convert_glb_to_usdz_sync(input_path: str, output_path: str):
     sys.stdout = io.StringIO()
     sys.stderr = io.StringIO()
 
-    bpy.ops.wm.read_factory_settings(use_empty=True)
     try:
-        bpy.ops.import_scene.gltf(filepath=preprocessed_path)
-    except Exception as e:
-        raise Exception(f"Lỗi đọc file GLB: {str(e)}")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        try:
+            bpy.ops.import_scene.gltf(filepath=preprocessed_path, **GLTF_IMPORT_OPTIONS)
+        except Exception as e:
+            raise Exception(f"Lỗi đọc file GLB: {str(e)}")
 
-    try:
-        bpy.ops.wm.usd_export(
-            filepath=output_path,
-            export_materials=True,
-            export_uvmaps=True,
-            export_normals=True,
-            export_animation=True,
-            evaluation_mode='RENDER'
-        )
-    except Exception as e:
-        raise Exception(f"Lỗi xuất file USDZ: {str(e)}")
+        try:
+            prepare_scene_for_quicklook(bpy.context.scene)
+        except Exception as e:
+            raise Exception(f"Lỗi chuẩn hoá model cho Quick Look: {str(e)}")
+
+        try:
+            bpy.ops.wm.usd_export(
+                filepath=output_path,
+                export_materials=True,
+                export_uvmaps=True,
+                export_normals=True,
+                export_animation=True,
+                evaluation_mode='RENDER'
+            )
+        except Exception as e:
+            raise Exception(f"Lỗi xuất file USDZ: {str(e)}")
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr
@@ -266,6 +338,100 @@ async def convert_model(
     except Exception as e:
         cleanup_files([input_path, output_path])
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# API upload nhiều file cùng lúc
+@app.post(
+    "/convert-batch",
+    tags=["Convert"],
+    summary="Upload nhiều file GLB và lưu USDZ lên storage",
+    description=(
+        "Nhận danh sách nhiều file `.glb` qua multipart form-data (`files`), convert tuần tự từng file sang `.usdz` "
+        "(an toàn cho state của Blender `bpy`) và upload lên storage.\n\n"
+        "- Giữ nguyên đúng thứ tự gửi lên (`index`) kèm tên file gốc (`filename`) và `usdz_url`.\n"
+        "- Hỗ trợ **partial success**: nếu 1 file lỗi hoặc sai định dạng, các file hợp lệ còn lại vẫn được convert bình thường."
+    ),
+    response_model=BatchConvertResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "Không có file nào được gửi lên."},
+    },
+)
+async def convert_models_batch(
+    files: list[UploadFile] = File(..., description="Danh sách các file mô hình 3D định dạng `.glb`."),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="Vui lòng gửi ít nhất 1 file .glb")
+
+    results: list[BatchConvertItemResult] = []
+    succeeded = 0
+    failed = 0
+
+    for index, file in enumerate(files):
+        filename = file.filename or f"file_{index}"
+        if not file.filename or not file.filename.lower().endswith(".glb"):
+            await file.close()
+            failed += 1
+            results.append(
+                BatchConvertItemResult(
+                    index=index,
+                    filename=filename,
+                    status="error",
+                    error="Chỉ chấp nhận file định dạng .glb",
+                )
+            )
+            continue
+
+        job_id = str(uuid.uuid4())
+        input_path = os.path.join(TEMP_DIR, f"{job_id}.glb")
+        output_path = os.path.join(TEMP_DIR, f"{job_id}.usdz")
+        object_key = f"{job_id}.usdz"
+
+        try:
+            with open(input_path, "wb") as buffer:
+                buffer.write(await file.read())
+
+            convert_glb_to_usdz_sync(input_path, output_path)
+
+            public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, object_key)
+
+            succeeded += 1
+            results.append(
+                BatchConvertItemResult(
+                    index=index,
+                    filename=filename,
+                    status="success",
+                    usdz_url=public_url,
+                )
+            )
+        except Exception as e:
+            failed += 1
+            results.append(
+                BatchConvertItemResult(
+                    index=index,
+                    filename=filename,
+                    status="error",
+                    error=str(e),
+                )
+            )
+        finally:
+            await file.close()
+            cleanup_files([input_path, output_path])
+
+    total = len(files)
+    if succeeded == total:
+        batch_status: Literal["success", "partial_success", "failed"] = "success"
+    elif succeeded == 0:
+        batch_status = "failed"
+    else:
+        batch_status = "partial_success"
+
+    return BatchConvertResponse(
+        status=batch_status,
+        total=total,
+        succeeded=succeeded,
+        failed=failed,
+        results=results,
+    )
 
 
 # API Convert from url
