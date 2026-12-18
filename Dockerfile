@@ -1,8 +1,9 @@
-# Stage 1: Install Node dependencies
+# Stage 1: Install Node dependencies with pnpm
 FROM node:22-slim AS node-deps
 WORKDIR /scripts
-COPY scripts/package.json scripts/package-lock.json ./
-RUN npm install
+RUN npm install -g pnpm
+COPY scripts/package.json scripts/pnpm-lock.yaml scripts/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile --prod
 
 # Stage 2: Main app
 FROM python:3.11-slim-bookworm
@@ -23,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --extra-index-url https://download.blender.org/pypi/ -r requirements.txt
 
 COPY . .
 

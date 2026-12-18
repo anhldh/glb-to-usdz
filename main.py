@@ -5,38 +5,100 @@ import io
 import uuid
 import asyncio
 import urllib.request
+from urllib.parse import unquote, urlparse
 import boto3
 from botocore.client import Config
 from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import subprocess
 
 # Import 
 from config import settings
 
-# Cấu hình MinIO client
-protocol = "https" if settings.MINIO_USE_SSL else "http"
-full_endpoint_url = f"{protocol}://{settings.MINIO_ENDPOINT}:{settings.MINIO_PORT}"
-
+# Cấu hình S3-compatible client (hỗ trợ Cloudflare R2, MinIO, AWS S3)
 s3_client = boto3.client(
     's3',
-    endpoint_url=full_endpoint_url,
-    aws_access_key_id=settings.MINIO_ACCESS_KEY,
-    aws_secret_access_key=settings.MINIO_SECRET_KEY,
-    config=Config(signature_version='s3v4')
+    endpoint_url=settings.endpoint_url,
+    aws_access_key_id=settings.STORAGE_ACCESS_KEY,
+    aws_secret_access_key=settings.STORAGE_SECRET_KEY,
+    region_name=settings.region_name,
+    config=Config(
+        signature_version='s3v4',
+        s3={'addressing_style': settings.STORAGE_ADDRESSING_STYLE},
+        request_checksum_calculation='when_required',
+        response_checksum_validation='when_required',
+    )
 )
+
+TAGS_METADATA = [
+    {
+        "name": "System",
+        "description": "Kiểm tra trạng thái hoạt động của service.",
+    },
+    {
+        "name": "Convert",
+        "description": "Các API chuyển đổi mô hình 3D từ `.glb` sang `.usdz` (hỗ trợ upload trực tiếp, từ URL công khai, hoặc từ storage S3-compatible như Cloudflare R2 / MinIO / AWS S3).",
+    },
+]
 
 app = FastAPI(
     title="3D USDZ Converter API",
-    description=" GLB sang USDZ sử dụng Blender Python API"
+    version="1.0.0",
+    description=(
+        "API chuyển đổi file 3D từ **GLB** sang **USDZ** (định dạng AR cho Apple / iOS Quick Look) "
+        "sử dụng **glTF-Transform** (tiền xử lý WebP/Draco/Meshopt) và **Blender Python API (`bpy`)**.\n\n"
+        "- Swagger UI: `/docs`\n"
+        "- ReDoc: `/redoc`\n"
+        "- OpenAPI JSON: `/openapi.json`"
+    ),
+    openapi_tags=TAGS_METADATA,
+    docs_url="/docs",
+    redoc_url="/redoc",
+    openapi_url="/openapi.json",
 )
 
 TEMP_DIR = "/tmp/usdz_converter"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
+
+class HealthResponse(BaseModel):
+    status: str = Field(..., examples=["ok"], description="Trạng thái hiện tại của API.")
+
+
+class ConvertSuccessResponse(BaseModel):
+    status: str = Field(..., examples=["success"], description="Kết quả xử lý.")
+    usdz_url: str = Field(
+        ...,
+        examples=["https://cdn.example.com/550e8400-e29b-41d4-a716-446655440000.usdz"],
+        description="Public URL của file `.usdz` sau khi upload lên storage.",
+    )
+
+
+class ErrorResponse(BaseModel):
+    detail: str = Field(..., examples=["Chỉ chấp nhận file định dạng .glb"], description="Chi tiết lỗi.")
+
+
 class ConvertUrlRequest(BaseModel):
-    url: str
+    url: str = Field(
+        ...,
+        examples=["https://example.com/models/chair.glb"],
+        description="URL HTTP/HTTPS công khai trỏ trực tiếp tới file `.glb`.",
+    )
+
+
+class ConvertFromStorageRequest(BaseModel):
+    url: str = Field(
+        ...,
+        examples=[
+            "https://pub-xxxx.r2.dev/models/chair.glb",
+            "models/chair.glb",
+        ],
+        description=(
+            "URL file trên storage (R2 public URL, MinIO URL, S3 endpoint/virtual-hosted URL) "
+            "hoặc object key nằm trong bucket cấu hình sẵn (ví dụ `chair.glb` hoặc `folder/chair.glb`)."
+        ),
+    )
 
 SCRIPTS_DIR = os.path.join(os.path.dirname(__file__), "scripts")
 
@@ -84,16 +146,65 @@ def convert_glb_to_usdz_sync(input_path: str, output_path: str):
         if os.path.exists(preprocessed_path):
             os.remove(preprocessed_path)
 
-def upload_to_minio_sync(file_path: str, object_name: str) -> str:
-    """Hàm upload file lên MinIO và trả về Public URL"""
+def build_public_url(object_name: str) -> str:
+    """Tạo Public URL phù hợp cho R2 (không kèm bucket) hoặc MinIO/S3 path-style (có kèm bucket)"""
+    base_url = settings.STORAGE_PUBLIC_URL.rstrip("/")
+    key = object_name.lstrip("/")
+    if settings.public_url_includes_bucket:
+        parsed_base = urlparse(base_url)
+        if parsed_base.path.rstrip("/") != f"/{settings.STORAGE_BUCKET}":
+            return f"{base_url}/{settings.STORAGE_BUCKET}/{key}"
+    return f"{base_url}/{key}"
+
+
+def parse_storage_url(url: str) -> tuple[str, str]:
+    """Parse URL hoặc object key sang (source_bucket, object_key) hỗ trợ R2, MinIO và S3"""
+    url = url.strip()
+    if not url:
+        raise ValueError("URL không được để trống")
+
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return settings.STORAGE_BUCKET, url.lstrip("/")
+
+    parsed = urlparse(url)
+    clean_path = unquote(parsed.path).lstrip("/")
+    if not clean_path:
+        raise ValueError("URL không hợp lệ")
+
+    host = (parsed.hostname or "").lower()
+    endpoint_host = (urlparse(settings.endpoint_url).hostname or "").lower() if settings.endpoint_url else ""
+
+    # 1. URL là S3 API endpoint (path-style) hoặc public URL kiểu MinIO có tên bucket ở đầu path
+    if (endpoint_host and host == endpoint_host) or settings.public_url_includes_bucket:
+        path_parts = clean_path.split("/", 1)
+        if len(path_parts) < 2 or not path_parts[1]:
+            raise ValueError("URL không hợp lệ")
+        return path_parts[0], path_parts[1]
+
+    # 2. AWS S3 virtual-hosted URL: https://<bucket>.s3[.<region>].amazonaws.com/<key>
+    if host.endswith(".amazonaws.com") and ".s3" in host:
+        bucket_from_host = host.split(".s3", 1)[0]
+        if bucket_from_host:
+            return bucket_from_host, clean_path
+
+    # 3. R2 public URL (*.r2.dev / custom domain) hoặc CDN gắn thẳng vào bucket
+    return settings.STORAGE_BUCKET, clean_path
+
+
+def upload_to_storage_sync(file_path: str, object_name: str) -> str:
+    """Hàm upload file lên Storage (R2/MinIO/S3) và trả về Public URL"""
     try:
-        # Đẩy file lên bucket
-        s3_client.upload_file(file_path, settings.MINIO_BUCKET, object_name)
-        
-        public_url = f"{settings.MINIO_PUBLIC_URL}/{settings.MINIO_BUCKET}/{object_name}"
-        return public_url
+        # Đẩy file lên bucket kèm ContentType chuẩn cho USDZ (iOS AR Quick Look)
+        s3_client.upload_file(
+            file_path,
+            settings.STORAGE_BUCKET,
+            object_name,
+            ExtraArgs={"ContentType": "model/vnd.usdz+zip"},
+        )
+
+        return build_public_url(object_name)
     except Exception as e:
-        raise Exception(f"Lỗi khi upload lên MinIO: {str(e)}")
+        raise Exception(f"Lỗi khi upload lên storage: {str(e)}")
 
 def cleanup_files(paths: list):
     """Hàm dọn rác"""
@@ -101,21 +212,41 @@ def cleanup_files(paths: list):
         if os.path.exists(path):
             os.remove(path)
 
-@app.get("/health")
-def healthcheck() -> dict:
-    return {"status": "ok"}
+@app.get(
+    "/health",
+    tags=["System"],
+    summary="Health check",
+    description="Kiểm tra API đang chạy bình thường.",
+    response_model=HealthResponse,
+)
+def healthcheck() -> HealthResponse:
+    return HealthResponse(status="ok")
+
 
 # API upload file
-@app.post("/convert")
-async def convert_model(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
-    if not file.filename.lower().endswith('.glb'):
+@app.post(
+    "/convert",
+    tags=["Convert"],
+    summary="Upload file GLB và lưu USDZ lên storage",
+    description="Nhận file `.glb` qua multipart form-data, chuyển đổi sang `.usdz`, upload lên storage (R2/MinIO/S3) và trả về Public URL.",
+    response_model=ConvertSuccessResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "File upload không đúng định dạng `.glb`."},
+        500: {"model": ErrorResponse, "description": "Lỗi trong quá trình convert hoặc upload lên storage."},
+    },
+)
+async def convert_model(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(..., description="File mô hình 3D định dạng `.glb`."),
+):
+    if not file.filename or not file.filename.lower().endswith('.glb'):
         raise HTTPException(status_code=400, detail="Chỉ chấp nhận file định dạng .glb")
 
     job_id = str(uuid.uuid4())
     input_path = os.path.join(TEMP_DIR, f"{job_id}.glb")
     output_path = os.path.join(TEMP_DIR, f"{job_id}.usdz")
 
-    minio_object_key = f"{job_id}.usdz"
+    object_key = f"{job_id}.usdz"
 
     try:
         with open(input_path, "wb") as buffer:
@@ -123,7 +254,7 @@ async def convert_model(background_tasks: BackgroundTasks, file: UploadFile = Fi
 
         convert_glb_to_usdz_sync(input_path, output_path)
 
-        public_url = await asyncio.to_thread(upload_to_minio_sync, output_path, minio_object_key)
+        public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, object_key)
 
         background_tasks.add_task(cleanup_files, [input_path, output_path])
 
@@ -135,15 +266,25 @@ async def convert_model(background_tasks: BackgroundTasks, file: UploadFile = Fi
     except Exception as e:
         cleanup_files([input_path, output_path])
         raise HTTPException(status_code=500, detail=str(e))
-    
+
+
 # API Convert from url
-@app.post("/convert-from-url")
+@app.post(
+    "/convert-from-url",
+    tags=["Convert"],
+    summary="Convert GLB từ URL công khai",
+    description="Tải file `.glb` từ URL HTTP/HTTPS công khai, convert sang `.usdz`, upload lên storage và trả về Public URL.",
+    response_model=ConvertSuccessResponse,
+    responses={
+        500: {"model": ErrorResponse, "description": "Không thể tải file từ URL, lỗi convert hoặc lỗi upload."},
+    },
+)
 async def convert_from_url(request: ConvertUrlRequest, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
     input_path = os.path.join(TEMP_DIR, f"{job_id}.glb")
     output_path = os.path.join(TEMP_DIR, f"{job_id}.usdz")
     
-    minio_object_key = f"{job_id}.usdz"
+    object_key = f"{job_id}.usdz"
 
     try:
         try:
@@ -153,7 +294,7 @@ async def convert_from_url(request: ConvertUrlRequest, background_tasks: Backgro
 
         convert_glb_to_usdz_sync(input_path, output_path)
 
-        public_url = await asyncio.to_thread(upload_to_minio_sync, output_path, minio_object_key)
+        public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, object_key)
 
         background_tasks.add_task(cleanup_files, [input_path, output_path])
 
@@ -166,44 +307,45 @@ async def convert_from_url(request: ConvertUrlRequest, background_tasks: Backgro
         cleanup_files([input_path, output_path])
         raise HTTPException(status_code=500, detail=str(e))
 
-# API Convert from MinIO
-class ConvertFromMinioRequest(BaseModel):
-    url: str 
 
-@app.post("/convert-from-minio")
-async def convert_from_minio(request: ConvertFromMinioRequest, background_tasks: BackgroundTasks):
+# API Convert from Storage (R2 / MinIO / S3)
+@app.post(
+    "/convert-from-storage",
+    tags=["Convert"],
+    summary="Convert GLB trực tiếp từ Storage (R2 / MinIO / S3)",
+    description=(
+        "Tải file `.glb` trực tiếp qua S3 API (hỗ trợ cả bucket private) từ Cloudflare R2, MinIO hoặc AWS S3, "
+        "convert sang `.usdz`, upload ngược lại bucket và trả về Public URL."
+    ),
+    response_model=ConvertSuccessResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "URL hoặc object key không hợp lệ."},
+        500: {"model": ErrorResponse, "description": "Không thể tải từ storage, lỗi convert hoặc lỗi upload."},
+    },
+)
+async def convert_from_storage(request: ConvertFromStorageRequest, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
     input_path = os.path.join(TEMP_DIR, f"{job_id}.glb")
     output_path = os.path.join(TEMP_DIR, f"{job_id}.usdz")
 
-    url = request.url.strip()
+    try:
+        source_bucket, source_object_key = parse_storage_url(request.url)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Không thể parse URL: {str(e)}")
 
-    if url.startswith("http://") or url.startswith("https://"):
-        try:
-            from urllib.parse import urlparse
-            parsed = urlparse(url)
-            path_parts = parsed.path.lstrip("/").split("/", 1)
-            if len(path_parts) < 2:
-                raise ValueError("URL không hợp lệ")
-            source_bucket = path_parts[0]
-            object_key = path_parts[1]
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Không thể parse URL: {str(e)}")
-    else:
-        source_bucket = settings.MINIO_BUCKET
-        object_key = url
-
-    minio_object_key = f"{job_id}.usdz"
+    output_object_key = f"{job_id}.usdz"
 
     try:
         try:
-            s3_client.download_file(source_bucket, object_key, input_path)
+            await asyncio.to_thread(s3_client.download_file, source_bucket, source_object_key, input_path)
         except Exception as e:
-            raise Exception(f"Không thể tải từ MinIO (bucket: {source_bucket}, key: {object_key}): {str(e)}")
+            raise Exception(
+                f"Không thể tải từ storage (bucket: {source_bucket}, key: {source_object_key}): {str(e)}"
+            )
 
         convert_glb_to_usdz_sync(input_path, output_path)
 
-        public_url = await asyncio.to_thread(upload_to_minio_sync, output_path, minio_object_key)
+        public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, output_object_key)
 
         background_tasks.add_task(cleanup_files, [input_path, output_path])
 
@@ -216,9 +358,46 @@ async def convert_from_minio(request: ConvertFromMinioRequest, background_tasks:
         cleanup_files([input_path, output_path])
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/convert-local-direct", summary="Convert GLB sang USDZ và tải về trực tiếp")
-async def convert_model_local_direct(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
-    if not file.filename.lower().endswith('.glb'):
+
+@app.post(
+    "/convert-from-minio",
+    tags=["Convert"],
+    summary="Convert GLB từ Storage (alias cũ của /convert-from-storage)",
+    description="Alias tương thích ngược cho `/convert-from-storage`. Khuyến nghị dùng `/convert-from-storage` cho tích hợp mới.",
+    response_model=ConvertSuccessResponse,
+    deprecated=True,
+    responses={
+        400: {"model": ErrorResponse, "description": "URL hoặc object key không hợp lệ."},
+        500: {"model": ErrorResponse, "description": "Không thể tải từ storage, lỗi convert hoặc lỗi upload."},
+    },
+)
+async def convert_from_minio(request: ConvertFromStorageRequest, background_tasks: BackgroundTasks):
+    return await convert_from_storage(request, background_tasks)
+
+
+@app.post(
+    "/convert-local-direct",
+    tags=["Convert"],
+    summary="Convert GLB sang USDZ và tải về trực tiếp",
+    description="Nhận file `.glb`, convert sang `.usdz` và trả trực tiếp file binary (`model/vnd.usdz+zip`) về client mà không upload lên storage.",
+    responses={
+        200: {
+            "description": "File `.usdz` đã chuyển đổi.",
+            "content": {
+                "model/vnd.usdz+zip": {
+                    "schema": {"type": "string", "format": "binary"}
+                }
+            },
+        },
+        400: {"model": ErrorResponse, "description": "File upload không đúng định dạng `.glb`."},
+        500: {"model": ErrorResponse, "description": "Lỗi trong quá trình convert."},
+    },
+)
+async def convert_model_local_direct(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(..., description="File mô hình 3D định dạng `.glb`."),
+):
+    if not file.filename or not file.filename.lower().endswith('.glb'):
         raise HTTPException(status_code=400, detail="Chỉ chấp nhận file định dạng .glb")
 
     job_id = str(uuid.uuid4())
