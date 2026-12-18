@@ -204,11 +204,14 @@ def _bake_vertex_colors(scene):
             nt.links.new(img_node.outputs["Color"], _principled(mat).inputs["Base Color"])
 
 
-def place_on_ground(scene):
+def place_on_ground(scene, max_size=None):
     """Đưa tâm model về gốc toạ độ (X/Y) và đáy model nằm trên mặt đất (Z=0).
 
     AR Quick Look đặt gốc toạ độ của file lên mặt phẳng phát hiện được; model nằm lệch xa
     gốc (vd. cách 26 m, chìm dưới sàn 13 m) sẽ không thấy đâu.
+
+    max_size (mét): nếu cạnh dài nhất của model lớn hơn giá trị này thì thu nhỏ đều về đúng
+    max_size (AR Quick Look hiển thị theo kích thước thật). Model nhỏ hơn giữ nguyên.
     """
     scene.frame_set(scene.frame_start)
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -235,20 +238,26 @@ def place_on_ground(scene):
 
     bb_min = np.min(mins, axis=0)
     bb_max = np.max(maxs, axis=0)
-    offset = (-(bb_min[0] + bb_max[0]) / 2, -(bb_min[1] + bb_max[1]) / 2, -bb_min[2])
-    if max(abs(v) for v in offset) < 1e-6:
+    offset = np.array([-(bb_min[0] + bb_max[0]) / 2, -(bb_min[1] + bb_max[1]) / 2, -bb_min[2]])
+    longest = float((bb_max - bb_min).max())
+    scale = 1.0
+    if max_size and longest > max_size:
+        scale = max_size / longest
+    if np.abs(offset).max() < 1e-6 and scale == 1.0:
         return
 
-    # Thêm 1 Empty cha chứa offset thay vì sửa location (object có thể đang có animation).
+    # Thêm 1 Empty cha chứa offset/scale thay vì sửa từng object (object có thể đang có animation).
+    # Ma trận của Empty = T(scale * offset) * S(scale) -> điểm p thành scale * (p + offset).
     roots = [o for o in scene.objects if o.parent is None]
     placement = bpy.data.objects.new("placement", None)
     scene.collection.objects.link(placement)
-    placement.location = offset
+    placement.location = tuple(offset * scale)
+    placement.scale = (scale, scale, scale)
     for obj in roots:
-        obj.parent = placement  # matrix_parent_inverse = identity -> dịch đúng bằng offset
+        obj.parent = placement  # matrix_parent_inverse = identity -> áp đúng transform trên
 
 
-def prepare_scene_for_quicklook(scene=None):
+def prepare_scene_for_quicklook(scene=None, max_size=None):
     scene = scene or bpy.context.scene
     bake_vertex_colors_to_textures(scene)
-    place_on_ground(scene)
+    place_on_ground(scene, max_size=max_size)

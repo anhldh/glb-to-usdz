@@ -113,3 +113,19 @@ Once running, open:
 | `POST` | `/convert-from-storage` | Download `.glb` directly from R2/MinIO/S3 (supports private buckets), convert, upload |
 | `POST` | `/convert-from-minio` | Legacy alias for `/convert-from-storage` |
 | `POST` | `/convert-local-direct` | Upload `.glb`, convert, and download `.usdz` directly |
+
+#### Optional parameter: `max_size`
+
+All convert endpoints accept an optional `max_size` (meters, `> 0`): if the model's longest dimension is larger, it is scaled down uniformly to exactly `max_size`; smaller models are left untouched. Omit it to keep the original size. AR Quick Look shows models at real-world scale, so oversized source models (e.g. a 100 m butterfly) are otherwise hard to see.
+
+- Multipart endpoints (`/convert`, `/convert-batch`, `/convert-local-direct`): send it as a form field.
+- JSON endpoints (`/convert-from-url`, `/convert-from-storage`): add it to the body.
+
+```bash
+curl -X POST http://localhost:8000/convert-local-direct \
+  -F "file=@butterfly.glb" -F "max_size=0.3" -o butterfly.usdz
+```
+
+```json
+{ "url": "https://example.com/models/turtle.glb", "max_size": 1.0 }
+```

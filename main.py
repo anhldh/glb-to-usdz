@@ -9,7 +9,7 @@ from typing import Literal, Optional
 from urllib.parse import unquote, urlparse
 import boto3
 from botocore.client import Config
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 import subprocess
@@ -145,12 +145,20 @@ class ErrorResponse(BaseModel):
     detail: str = Field(..., examples=["Chỉ chấp nhận file định dạng .glb"], description="Chi tiết lỗi.")
 
 
+MAX_SIZE_DESCRIPTION = (
+    "Tuỳ chọn. Giới hạn cạnh dài nhất của model (đơn vị mét). Model lớn hơn sẽ được thu nhỏ đều "
+    "về đúng kích thước này (AR Quick Look hiển thị theo kích thước thật); model nhỏ hơn giữ nguyên. "
+    "Bỏ trống để giữ nguyên kích thước gốc."
+)
+
+
 class ConvertUrlRequest(BaseModel):
     url: str = Field(
         ...,
         examples=["https://example.com/models/chair.glb"],
         description="URL HTTP/HTTPS công khai trỏ trực tiếp tới file `.glb`.",
     )
+    max_size: Optional[float] = Field(default=None, gt=0, examples=[1.0], description=MAX_SIZE_DESCRIPTION)
 
 
 class ConvertFromStorageRequest(BaseModel):
@@ -165,6 +173,7 @@ class ConvertFromStorageRequest(BaseModel):
             "hoặc object key nằm trong bucket cấu hình sẵn (ví dụ `chair.glb` hoặc `folder/chair.glb`)."
         ),
     )
+    max_size: Optional[float] = Field(default=None, gt=0, examples=[1.0], description=MAX_SIZE_DESCRIPTION)
 
 SCRIPTS_DIR = os.path.join(os.path.dirname(__file__), "scripts")
 
@@ -178,7 +187,7 @@ def preprocess_glb(input_path: str, output_path: str):
         raise Exception(f"Preprocess GLB failed: {result.stderr}")
     # print(result.stdout)
 
-def convert_glb_to_usdz_sync(input_path: str, output_path: str):
+def convert_glb_to_usdz_sync(input_path: str, output_path: str, max_size: Optional[float] = None):
     preprocessed_path = input_path.replace(".glb", "_processed.glb")
     
     preprocess_glb(input_path, preprocessed_path)
@@ -197,7 +206,7 @@ def convert_glb_to_usdz_sync(input_path: str, output_path: str):
             raise Exception(f"Lỗi đọc file GLB: {str(e)}")
 
         try:
-            prepare_scene_for_quicklook(bpy.context.scene)
+            prepare_scene_for_quicklook(bpy.context.scene, max_size=max_size)
         except Exception as e:
             raise Exception(f"Lỗi chuẩn hoá model cho Quick Look: {str(e)}")
 
@@ -310,6 +319,7 @@ def healthcheck() -> HealthResponse:
 async def convert_model(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="File mô hình 3D định dạng `.glb`."),
+    max_size: Optional[float] = Form(default=None, gt=0, description=MAX_SIZE_DESCRIPTION),
 ):
     if not file.filename or not file.filename.lower().endswith('.glb'):
         raise HTTPException(status_code=400, detail="Chỉ chấp nhận file định dạng .glb")
@@ -324,7 +334,7 @@ async def convert_model(
         with open(input_path, "wb") as buffer:
             buffer.write(await file.read())
 
-        convert_glb_to_usdz_sync(input_path, output_path)
+        convert_glb_to_usdz_sync(input_path, output_path, max_size)
 
         public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, object_key)
 
@@ -358,6 +368,7 @@ async def convert_model(
 )
 async def convert_models_batch(
     files: list[UploadFile] = File(..., description="Danh sách các file mô hình 3D định dạng `.glb`."),
+    max_size: Optional[float] = Form(default=None, gt=0, description=MAX_SIZE_DESCRIPTION),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="Vui lòng gửi ít nhất 1 file .glb")
@@ -390,7 +401,7 @@ async def convert_models_batch(
             with open(input_path, "wb") as buffer:
                 buffer.write(await file.read())
 
-            convert_glb_to_usdz_sync(input_path, output_path)
+            convert_glb_to_usdz_sync(input_path, output_path, max_size)
 
             public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, object_key)
 
@@ -458,7 +469,7 @@ async def convert_from_url(request: ConvertUrlRequest, background_tasks: Backgro
         except Exception as e:
             raise Exception(f"Không thể tải file từ URL: {str(e)}")
 
-        convert_glb_to_usdz_sync(input_path, output_path)
+        convert_glb_to_usdz_sync(input_path, output_path, request.max_size)
 
         public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, object_key)
 
@@ -509,7 +520,7 @@ async def convert_from_storage(request: ConvertFromStorageRequest, background_ta
                 f"Không thể tải từ storage (bucket: {source_bucket}, key: {source_object_key}): {str(e)}"
             )
 
-        convert_glb_to_usdz_sync(input_path, output_path)
+        convert_glb_to_usdz_sync(input_path, output_path, request.max_size)
 
         public_url = await asyncio.to_thread(upload_to_storage_sync, output_path, output_object_key)
 
@@ -562,6 +573,7 @@ async def convert_from_minio(request: ConvertFromStorageRequest, background_task
 async def convert_model_local_direct(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="File mô hình 3D định dạng `.glb`."),
+    max_size: Optional[float] = Form(default=None, gt=0, description=MAX_SIZE_DESCRIPTION),
 ):
     if not file.filename or not file.filename.lower().endswith('.glb'):
         raise HTTPException(status_code=400, detail="Chỉ chấp nhận file định dạng .glb")
@@ -576,7 +588,7 @@ async def convert_model_local_direct(
             buffer.write(await file.read())
 
         # 2. Chạy hàm convert qua Blender
-        convert_glb_to_usdz_sync(input_path, output_path)
+        convert_glb_to_usdz_sync(input_path, output_path, max_size)
 
         # Lấy tên file gốc (bỏ đuôi .glb) để đặt tên cho file tải về
         original_filename = os.path.splitext(file.filename)[0]
