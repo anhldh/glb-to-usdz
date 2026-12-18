@@ -6,6 +6,7 @@ env/
 # 2. File cấu hình & Bảo mật (Secrets/Config)
 .env
 .env.*
+!.env.example
 *.pem
 config.ini
 
